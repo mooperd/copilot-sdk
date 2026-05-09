@@ -1,0 +1,49 @@
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: copilot-hello-__TASK_ID__
+  namespace: default
+  labels:
+    app: copilot-poc
+    task-id: "__TASK_ID__"
+spec:
+  backoffLimit: 1
+  ttlSecondsAfterFinished: 600
+  template:
+    metadata:
+      labels:
+        app: copilot-poc
+        task-id: "__TASK_ID__"
+    spec:
+      restartPolicy: Never
+      containers:
+        - name: agent
+          image: copilot-poc-agent:latest
+          imagePullPolicy: Never
+          env:
+            - name: TASK_ID
+              value: "__TASK_ID__"
+            - name: GITHUB_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: copilot-auth
+                  key: github-token
+            - name: GIT_REPO_URL
+              value: "git@git-server.default.svc.cluster.local:/home/git/repo.git"
+          volumeMounts:
+            - name: ssh-key
+              mountPath: /root/.ssh/id_ed25519
+              subPath: id_ed25519
+              readOnly: true
+          resources:
+            requests:
+              cpu: "250m"
+              memory: "256Mi"
+            limits:
+              cpu: "500m"
+              memory: "512Mi"
+      volumes:
+        - name: ssh-key
+          secret:
+            secretName: git-ssh-key
+            defaultMode: 0400

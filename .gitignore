@@ -12,3 +12,5 @@ test/scenarios/**/rust/Cargo.lock
 
 # C# Dev Kit
 *.csproj.lscache
+k8s-poc/.env
+k8s-poc/git-plus-ssh/.ssh-keys/
