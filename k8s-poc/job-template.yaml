@@ -23,6 +23,8 @@ spec:
           env:
             - name: TASK_ID
               value: "__TASK_ID__"
+            - name: TASK_PROMPT
+              value: "__TASK_PROMPT__"
             - name: GITHUB_TOKEN
               valueFrom:
                 secretKeyRef:

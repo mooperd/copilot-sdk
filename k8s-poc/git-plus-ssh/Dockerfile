@@ -1,10 +1,9 @@
 FROM debian:bookworm-slim
 
 RUN apt-get update && \
-    apt-get install -y --no-install-recommends openssh-server git git-lfs && \
+    apt-get install -y --no-install-recommends openssh-server git && \
     rm -rf /var/lib/apt/lists/* && \
-    mkdir /run/sshd && \
-    git lfs install --system
+    mkdir /run/sshd
 
 # Create git user
 RUN adduser --disabled-password --gecos "" git && \
@@ -12,8 +11,9 @@ RUN adduser --disabled-password --gecos "" git && \
     chmod 700 /home/git/.ssh && \
     chown git:git /home/git/.ssh
 
-# Initialize bare repo
+# Initialize bare repo with HEAD pointing to main
 RUN git init --bare /home/git/repo.git && \
+    git -C /home/git/repo.git symbolic-ref HEAD refs/heads/main && \
     chown -R git:git /home/git/repo.git
 
 # Public key baked in at build time

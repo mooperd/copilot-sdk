@@ -1,0 +1,177 @@
+{% extends "base.html" %}
+{% block title %}Dashboard — Copilot K8s Console{% endblock %}
+
+{% block content %}
+<div class="row">
+  <!-- Left: Dispatch form -->
+  <div class="col-lg-5 mb-4">
+    <div class="card">
+      <div class="card-header">Dispatch Tasks</div>
+      <div class="card-body">
+        <form method="POST" action="{{ url_for('dispatch') }}">
+          <div class="mb-3">
+            <label for="prompt" class="form-label">Prompt</label>
+            <textarea class="form-control" id="prompt" name="prompt" rows="6"
+              placeholder="Describe the task for each agent...">You have access to a codebase. Analyze the code and provide a concise summary: what it does, the main technologies, and how it is structured.</textarea>
+          </div>
+          <div class="row mb-3">
+            <div class="col">
+              <label for="num_tasks" class="form-label">Number of tasks</label>
+              <input type="number" class="form-control" id="num_tasks" name="num_tasks" value="3" min="1" max="50">
+            </div>
+          </div>
+          <div class="mb-3 form-check">
+            <input type="checkbox" class="form-check-input" id="cleanup" name="cleanup" value="1">
+            <label class="form-check-label" for="cleanup">Delete existing jobs first</label>
+          </div>
+          <button type="submit" class="btn btn-primary">Launch</button>
+        </form>
+      </div>
+    </div>
+  </div>
+
+  <!-- Right: Jobs -->
+  <div class="col-lg-7 mb-4">
+    <div class="card">
+      <div class="card-header d-flex justify-content-between align-items-center">
+        <span>Jobs (<span id="jobs-count">{{ jobs|length }}</span>)</span>
+        <div>
+          <button class="btn btn-sm btn-outline-light" onclick="location.reload()">Refresh</button>
+          {% if jobs %}
+          <form method="POST" action="{{ url_for('delete_all_jobs') }}" class="d-inline">
+            <button type="submit" class="btn btn-sm btn-outline-danger"
+              onclick="return confirm('Delete all jobs?')">Delete All</button>
+          </form>
+          {% endif %}
+        </div>
+      </div>
+      <div class="card-body p-0">
+        {% if jobs %}
+        <table class="table table-sm table-hover mb-0">
+          <thead>
+            <tr>
+              <th>Job</th>
+              <th>Status</th>
+              <th>Created</th>
+              <th></th>
+            </tr>
+          </thead>
+          <tbody id="jobs-tbody">
+            {% for job in jobs %}
+            <tr>
+              <td><code>{{ job.name }}</code></td>
+              <td><span class="badge badge-{{ job.state }}">{{ job.state }}</span></td>
+              <td><small>{{ job.created }}</small></td>
+              <td class="text-end">
+                <a href="{{ url_for('job_logs', job_name=job.name) }}" class="btn btn-sm btn-outline-light">Logs</a>
+                <form method="POST" action="{{ url_for('delete_job', job_name=job.name) }}" class="d-inline">
+                  <button type="submit" class="btn btn-sm btn-outline-danger">&times;</button>
+                </form>
+              </td>
+            </tr>
+            {% endfor %}
+          </tbody>
+        </table>
+        {% else %}
+        <p class="text-muted p-3 mb-0">No jobs running.</p>
+        {% endif %}
+      </div>
+    </div>
+  </div>
+</div>
+
+<!-- Branches / Commits -->
+<div class="row">
+  <div class="col-12">
+    <div class="card">
+      <div class="card-header">Branches on Git Server (<span id="branches-count">{{ branches|length }}</span>)</div>
+      <div class="card-body p-0">
+        {% if branches %}
+        <table class="table table-sm table-hover mb-0">
+          <thead>
+            <tr>
+              <th>Branch</th>
+              <th>Commit</th>
+              <th>Date</th>
+              <th>Subject</th>
+            </tr>
+          </thead>
+          <tbody id="branches-tbody">
+            {% for b in branches %}
+            <tr>
+              <td><code>{{ b.name }}</code></td>
+              <td><code>{{ b.commit }}</code></td>
+              <td><small>{{ b.date }}</small></td>
+              <td>{{ b.subject }}</td>
+            </tr>
+            {% endfor %}
+          </tbody>
+        </table>
+        {% else %}
+        <p class="text-muted p-3 mb-0">No branches found (is the git server running?).</p>
+        {% endif %}
+      </div>
+    </div>
+  </div>
+</div>
+{% endblock %}
+
+{% block scripts %}
+<script>
+  const badgeClass = s => `badge badge-${s}`;
+
+  function renderJobs(jobs) {
+    const tbody = document.getElementById('jobs-tbody');
+    const count = document.getElementById('jobs-count');
+    count.textContent = jobs.length;
+    if (!jobs.length) {
+      tbody.innerHTML = '<tr><td colspan="4" class="text-muted p-3">No jobs running.</td></tr>';
+      return;
+    }
+    tbody.innerHTML = jobs.map(j => `
+      <tr>
+        <td><code>${j.name}</code></td>
+        <td><span class="${badgeClass(j.state)}">${j.state}</span></td>
+        <td><small>${j.created}</small></td>
+        <td class="text-end">
+          <a href="/jobs/${j.name}/logs" class="btn btn-sm btn-outline-light">Logs</a>
+          <form method="POST" action="/jobs/${j.name}/delete" class="d-inline">
+            <button type="submit" class="btn btn-sm btn-outline-danger">&times;</button>
+          </form>
+        </td>
+      </tr>`).join('');
+  }
+
+  function renderBranches(branches) {
+    const tbody = document.getElementById('branches-tbody');
+    const count = document.getElementById('branches-count');
+    count.textContent = branches.length;
+    if (!branches.length) {
+      tbody.innerHTML = '<tr><td colspan="4" class="text-muted p-3">No branches found.</td></tr>';
+      return;
+    }
+    tbody.innerHTML = branches.map(b => `
+      <tr>
+        <td><code>${b.name}</code></td>
+        <td><code>${b.commit}</code></td>
+        <td><small>${b.date}</small></td>
+        <td>${b.subject}</td>
+      </tr>`).join('');
+  }
+
+  async function refresh() {
+    try {
+      const [jobs, branches] = await Promise.all([
+        fetch('/api/jobs').then(r => r.json()),
+        fetch('/api/branches').then(r => r.json()),
+      ]);
+      renderJobs(jobs);
+      renderBranches(branches);
+    } catch (e) {
+      console.error('Refresh failed:', e);
+    }
+  }
+
+  setInterval(refresh, 5000);
+</script>
+{% endblock %}

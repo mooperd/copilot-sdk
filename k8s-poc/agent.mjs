@@ -40,6 +40,9 @@ async function main() {
 
   // Repo is baked into the image at /workspace — add git server as push remote
   run(`git remote add pushremote ${gitRepoUrl}`, { cwd: workspaceDir });
+  // Disable LFS hooks — git-lfs isn't installed in the container image and the
+  // post-checkout hook would otherwise exit 1, causing execSync to throw.
+  run(`git config --local core.hooksPath /dev/null`, { cwd: workspaceDir });
   run(`git checkout -b ${branchName}`, { cwd: workspaceDir });
   run(`git config user.email "copilot-worker@local"`, { cwd: workspaceDir });
   run(`git config user.name "Copilot Worker ${taskId}"`, { cwd: workspaceDir });
@@ -69,7 +72,7 @@ async function main() {
 
   run(`git add -A`, { cwd: workspaceDir });
   run(`git commit -m "task-${taskId}: copilot summary"`, { cwd: workspaceDir });
-  run(`git push pushremote ${branchName}`, { cwd: workspaceDir });
+  run(`git push --force pushremote ${branchName}`, { cwd: workspaceDir });
 
   console.log(`[task-${taskId}] Pushed branch ${branchName}`);
 

@@ -11,11 +11,7 @@ echo ""
 
 # ── Step 1: Build the container image ──
 echo "▶ Building container image: $IMAGE_NAME"
-BUILD_ARGS=""
-if [ -n "${GIT_TOKEN:-}" ]; then
-  BUILD_ARGS="--build-arg GIT_TOKEN=$GIT_TOKEN"
-fi
-docker build $BUILD_ARGS -t "$IMAGE_NAME:latest" "$SCRIPT_DIR"
+docker build -t "$IMAGE_NAME:latest" "$SCRIPT_DIR"
 echo ""
 
 # ── Step 2: Check the secret exists ──
