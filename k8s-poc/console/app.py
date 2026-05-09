@@ -3,6 +3,8 @@
 
 import json
 import os
+import re
+import signal
 import subprocess
 import uuid
 from pathlib import Path
@@ -13,6 +15,8 @@ app = Flask(__name__)
 
 SCRIPT_DIR = Path(__file__).resolve().parent.parent  # k8s-poc/
 JOB_TEMPLATE = SCRIPT_DIR / "job-template.yaml"
+SSH_KEY = SCRIPT_DIR / "git-plus-ssh" / ".ssh-keys" / "id_ed25519"
+LOCAL_REPO = Path(os.environ.get("LOCAL_REPO", Path.home() / "Documents" / "GitHub" / "phr"))
 
 
 def kubectl(*args: str) -> str:
@@ -154,6 +158,179 @@ def api_jobs():
 @app.route("/api/branches")
 def api_branches():
     return jsonify(get_branches())
+
+
+# ── Git operations on local repo ──────────────────────────────────────────
+
+GIT_SSH_CMD = f"ssh -i {SSH_KEY} -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -p 2222"
+_port_forward_proc = None
+
+
+def _ensure_port_forward():
+    """Start kubectl port-forward if not already running."""
+    global _port_forward_proc
+    if _port_forward_proc and _port_forward_proc.poll() is None:
+        return
+    # Kill any stale port-forward on 2222
+    subprocess.run("lsof -ti tcp:2222 | xargs kill 2>/dev/null || true",
+                   shell=True, timeout=5)
+    _port_forward_proc = subprocess.Popen(
+        ["kubectl", "port-forward", "svc/git-server", "2222:22"],
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+    )
+    import time
+    time.sleep(2)  # wait for port-forward to establish
+
+
+def _stop_port_forward():
+    global _port_forward_proc
+    if _port_forward_proc and _port_forward_proc.poll() is None:
+        _port_forward_proc.terminate()
+        _port_forward_proc.wait(timeout=5)
+    _port_forward_proc = None
+
+
+def git_local(*args: str, check: bool = True) -> subprocess.CompletedProcess:
+    """Run a git command in the local repo with SSH credentials."""
+    env = {**os.environ, "GIT_SSH_COMMAND": GIT_SSH_CMD}
+    return subprocess.run(
+        ["git", *args],
+        cwd=LOCAL_REPO, capture_output=True, text=True,
+        timeout=60, env=env,
+    )
+
+
+def _ensure_remote():
+    """Make sure k8s-git remote exists in the local repo."""
+    r = git_local("remote", "get-url", "k8s-git")
+    if r.returncode != 0:
+        git_local("remote", "add", "k8s-git", "git@127.0.0.1:/home/git/repo.git")
+
+
+def get_local_branches():
+    """List k8s-git remote branches in the local repo."""
+    r = git_local("branch", "-r", "--list", "k8s-git/*")
+    if r.returncode != 0:
+        return []
+    branches = []
+    for line in r.stdout.strip().splitlines():
+        name = line.strip()
+        if " -> " in name:
+            continue
+        branches.append(name)
+    return branches
+
+
+def _server_base_branch():
+    """Detect the base branch name on k8s-git."""
+    for candidate in ("k8s-git/develop", "k8s-git/main", "k8s-git/master"):
+        r = git_local("rev-parse", "--verify", candidate)
+        if r.returncode == 0:
+            return candidate
+    return "k8s-git/develop"
+
+
+@app.route("/git/fetch", methods=["POST"])
+def git_fetch():
+    _ensure_port_forward()
+    _ensure_remote()
+    r = git_local("fetch", "k8s-git")
+    if r.returncode != 0:
+        return jsonify({"ok": False, "error": r.stderr}), 500
+    branches = get_local_branches()
+    return jsonify({"ok": True, "branches": branches})
+
+
+@app.route("/git/diff/<path:branch>")
+def git_diff(branch: str):
+    """Show diff of a remote branch against main."""
+    # Sanitize branch name
+    if not re.match(r'^[\w./-]+$', branch):
+        return "Invalid branch name", 400
+    # Auto-fetch so the refs exist locally
+    _ensure_port_forward()
+    _ensure_remote()
+    git_local("fetch", "k8s-git")
+    base = _server_base_branch()
+    r = git_local("log", "--oneline", "-20", f"k8s-git/{branch}")
+    log_output = r.stdout if r.returncode == 0 else r.stderr
+    r = git_local("diff", "--stat", f"{base}...k8s-git/{branch}")
+    stat_output = r.stdout if r.returncode == 0 else r.stderr
+    r = git_local("diff", f"{base}...k8s-git/{branch}")
+    diff_output = r.stdout if r.returncode == 0 else r.stderr
+    return render_template("diff.html", branch=branch,
+                           log=log_output, stat=stat_output, diff=diff_output)
+
+
+@app.route("/git/merge", methods=["POST"])
+def git_merge():
+    """Merge selected task branches into a new combined branch."""
+    branches = request.form.getlist("branches")
+    if not branches:
+        return redirect(url_for("index"))
+
+    # Sanitize
+    for b in branches:
+        if not re.match(r'^[\w./-]+$', b):
+            return jsonify({"ok": False, "error": f"Invalid branch: {b}"}), 400
+
+    target = request.form.get("target_branch", "").strip()
+    if not target:
+        target = f"copilot/merged-{uuid.uuid4().hex[:6]}"
+    if not re.match(r'^[\w./-]+$', target):
+        return jsonify({"ok": False, "error": "Invalid target branch name"}), 400
+
+    # Find the base — use the server's main/master branch
+    _ensure_port_forward()
+    _ensure_remote()
+    git_local("fetch", "k8s-git")
+    base = _server_base_branch()
+
+    steps = []
+
+    # Create the merge branch from the base
+    r = git_local("checkout", "-b", target, base)
+    if r.returncode != 0:
+        # Branch might already exist — try switching
+        r = git_local("checkout", target)
+        if r.returncode != 0:
+            return render_template("merge_result.html", target=target,
+                                   success=False, steps=[],
+                                   error=f"Cannot checkout: {r.stderr}")
+    steps.append(f"Created branch {target} from {base}")
+
+    # Try octopus merge first
+    remote_refs = [f"k8s-git/{b}" for b in branches]
+    r = git_local("merge", "--no-edit", "-m",
+                  f"Merge {len(branches)} task branches", *remote_refs)
+
+    if r.returncode == 0:
+        steps.append(f"Octopus merge of {len(branches)} branches succeeded")
+        # Go back to previous branch
+        git_local("checkout", "-")
+        return render_template("merge_result.html", target=target,
+                               success=True, steps=steps, error=None,
+                               merge_output=r.stdout)
+    else:
+        # Octopus failed — abort and try sequential
+        git_local("merge", "--abort")
+        steps.append("Octopus merge failed, falling back to sequential")
+
+        conflicts = []
+        for ref in remote_refs:
+            r = git_local("merge", "--no-edit", ref)
+            if r.returncode == 0:
+                steps.append(f"Merged {ref}")
+            else:
+                git_local("merge", "--abort")
+                conflicts.append(ref)
+                steps.append(f"CONFLICT: {ref} — skipped")
+
+        git_local("checkout", "-")
+        return render_template("merge_result.html", target=target,
+                               success=len(conflicts) == 0,
+                               steps=steps, conflicts=conflicts,
+                               error=None, merge_output="")
 
 
 if __name__ == "__main__":

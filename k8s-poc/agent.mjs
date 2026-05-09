@@ -49,14 +49,17 @@ async function main() {
 
   // Build prompt with file tree context
   const fileTree = getFileTree(workspaceDir);
-  const taskPrompt = process.env.TASK_PROMPT ||
-    `You have access to a codebase. Here is the file tree (depth 3):\n\n${fileTree.join("\n")}\n\nPlease provide a concise summary of this codebase: what it does, the main technologies used, and how it is structured.`;
+  const envPrompt = (process.env.TASK_PROMPT || "").trim();
+  const taskPrompt = envPrompt && envPrompt !== "__TASK_PROMPT__"
+    ? envPrompt
+    : `You have access to a codebase. Here is the file tree (depth 3):\n\n${fileTree.join("\n")}\n\nPlease provide a concise summary of this codebase: what it does, the main technologies used, and how it is structured.`;
 
   const client = new CopilotClient({
     gitHubToken: process.env.GITHUB_TOKEN,
   });
   const session = await client.createSession({
     onPermissionRequest: approveAll,
+    workingDirectory: workspaceDir,
   });
 
   console.log(`[task-${taskId}] Session created, sending prompt...`);

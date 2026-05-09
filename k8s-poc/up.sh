@@ -71,9 +71,10 @@ export GIT_SSH_COMMAND="ssh -i $KEY_DIR/id_ed25519 -o StrictHostKeyChecking=no -
 export GIT_LFS_SKIP_PUSH=1
 
 cd "$REPO_PATH"
+LOCAL_BRANCH="$(git branch --show-current)"
 git remote remove k8s-git 2>/dev/null || true
 git remote add k8s-git "git@127.0.0.1:/home/git/repo.git"
-git push k8s-git "$(git branch --show-current):main" --force
+git push k8s-git "$LOCAL_BRANCH:$LOCAL_BRANCH" --force
 
 kill $PF_PID 2>/dev/null || true
 wait $PF_PID 2>/dev/null || true
@@ -86,7 +87,7 @@ echo ""
 
 echo "▶ Launching $NUM_TASKS jobs..."
 for i in $(seq 1 "$NUM_TASKS"); do
-  sed "s/__TASK_ID__/$i/g" "$SCRIPT_DIR/job-template.yaml" | kubectl apply -f -
+  sed -e "s/__TASK_ID__/$i/g" -e "s/__TASK_PROMPT__//g" "$SCRIPT_DIR/job-template.yaml" | kubectl apply -f -
 done
 echo ""
 

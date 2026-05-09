@@ -84,32 +84,66 @@
 <div class="row">
   <div class="col-12">
     <div class="card">
-      <div class="card-header">Branches on Git Server (<span id="branches-count">{{ branches|length }}</span>)</div>
+      <div class="card-header d-flex justify-content-between align-items-center">
+        <span>Branches on Git Server (<span id="branches-count">{{ branches|length }}</span>)</span>
+        <button class="btn btn-sm btn-outline-info" id="fetch-btn" onclick="fetchBranches()">
+          Fetch to Local
+        </button>
+      </div>
       <div class="card-body p-0">
         {% if branches %}
-        <table class="table table-sm table-hover mb-0">
-          <thead>
-            <tr>
-              <th>Branch</th>
-              <th>Commit</th>
-              <th>Date</th>
-              <th>Subject</th>
-            </tr>
-          </thead>
-          <tbody id="branches-tbody">
-            {% for b in branches %}
-            <tr>
-              <td><code>{{ b.name }}</code></td>
-              <td><code>{{ b.commit }}</code></td>
-              <td><small>{{ b.date }}</small></td>
-              <td>{{ b.subject }}</td>
-            </tr>
-            {% endfor %}
-          </tbody>
-        </table>
+        <form method="POST" action="{{ url_for('git_merge') }}" id="merge-form">
+          <table class="table table-sm table-hover mb-0">
+            <thead>
+              <tr>
+                <th style="width:2rem"><input type="checkbox" id="select-all" onclick="toggleAll(this)"></th>
+                <th>Branch</th>
+                <th>Commit</th>
+                <th>Date</th>
+                <th>Subject</th>
+                <th></th>
+              </tr>
+            </thead>
+            <tbody id="branches-tbody">
+              {% for b in branches %}
+              <tr>
+                <td>
+                  {% if b.name != 'main' and b.name != 'master' %}
+                  <input type="checkbox" name="branches" value="{{ b.name }}" class="branch-cb">
+                  {% endif %}
+                </td>
+                <td><code>{{ b.name }}</code></td>
+                <td><code>{{ b.commit }}</code></td>
+                <td><small>{{ b.date }}</small></td>
+                <td>{{ b.subject }}</td>
+                <td>
+                  {% if b.name != 'main' and b.name != 'master' %}
+                  <a href="{{ url_for('git_diff', branch=b.name) }}" class="btn btn-sm btn-outline-light">Diff</a>
+                  {% endif %}
+                </td>
+              </tr>
+              {% endfor %}
+            </tbody>
+          </table>
+          <div class="p-3 d-flex align-items-center gap-2" id="merge-bar" style="display:none!important">
+            <input type="text" name="target_branch" class="form-control form-control-sm" style="max-width:300px"
+              placeholder="Target branch (auto-generated if empty)">
+            <button type="submit" class="btn btn-sm btn-success" id="merge-btn" disabled>
+              Merge Selected
+            </button>
+          </div>
+        </form>
         {% else %}
         <p class="text-muted p-3 mb-0">No branches found (is the git server running?).</p>
         {% endif %}
+      </div>
+    </div>
+
+    <!-- Local branches (fetched) -->
+    <div class="card mt-3" id="local-branches-card" style="display:none">
+      <div class="card-header">Local Branches (k8s-git remote)</div>
+      <div class="card-body p-0">
+        <ul class="list-group list-group-flush" id="local-branches-list"></ul>
       </div>
     </div>
   </div>
@@ -147,17 +181,82 @@
     const count = document.getElementById('branches-count');
     count.textContent = branches.length;
     if (!branches.length) {
-      tbody.innerHTML = '<tr><td colspan="4" class="text-muted p-3">No branches found.</td></tr>';
+      tbody.innerHTML = '<tr><td colspan="6" class="text-muted p-3">No branches found.</td></tr>';
       return;
     }
-    tbody.innerHTML = branches.map(b => `
+    tbody.innerHTML = branches.map(b => {
+      const isDefault = b.name === 'main' || b.name === 'master';
+      return `
       <tr>
+        <td>${isDefault ? '' : `<input type="checkbox" name="branches" value="${b.name}" class="branch-cb" onchange="updateMergeBar()">`}</td>
         <td><code>${b.name}</code></td>
         <td><code>${b.commit}</code></td>
         <td><small>${b.date}</small></td>
         <td>${b.subject}</td>
-      </tr>`).join('');
+        <td>${isDefault ? '' : `<a href="/git/diff/${b.name}" class="btn btn-sm btn-outline-light">Diff</a>`}</td>
+      </tr>`;
+    }).join('');
   }
+
+  function toggleAll(el) {
+    document.querySelectorAll('.branch-cb').forEach(cb => { cb.checked = el.checked; });
+    updateMergeBar();
+  }
+
+  function updateMergeBar() {
+    const checked = document.querySelectorAll('.branch-cb:checked').length;
+    const bar = document.getElementById('merge-bar');
+    const btn = document.getElementById('merge-btn');
+    if (bar) {
+      bar.style.display = checked > 0 ? 'flex' : 'none';
+      bar.style.setProperty('display', checked > 0 ? 'flex' : 'none', 'important');
+    }
+    if (btn) {
+      btn.disabled = checked === 0;
+      btn.textContent = checked > 0 ? `Merge ${checked} Branch${checked > 1 ? 'es' : ''}` : 'Merge Selected';
+    }
+  }
+
+  async function fetchBranches() {
+    const btn = document.getElementById('fetch-btn');
+    btn.disabled = true;
+    btn.textContent = 'Fetching...';
+    try {
+      const r = await fetch('/git/fetch', { method: 'POST' });
+      const data = await r.json();
+      if (data.ok) {
+        const card = document.getElementById('local-branches-card');
+        const list = document.getElementById('local-branches-list');
+        card.style.display = 'block';
+        list.innerHTML = data.branches.map(b =>
+          `<li class="list-group-item">${b}</li>`
+        ).join('');
+        btn.textContent = `Fetched ${data.branches.length} branches`;
+        btn.classList.remove('btn-outline-info');
+        btn.classList.add('btn-outline-success');
+      } else {
+        alert('Fetch failed: ' + (data.error || 'unknown error'));
+        btn.textContent = 'Fetch Failed';
+        btn.classList.remove('btn-outline-info');
+        btn.classList.add('btn-outline-danger');
+      }
+    } catch (e) {
+      alert('Fetch error: ' + e);
+      btn.textContent = 'Fetch Failed';
+    }
+    setTimeout(() => {
+      btn.disabled = false;
+      btn.textContent = 'Fetch to Local';
+      btn.className = 'btn btn-sm btn-outline-info';
+    }, 3000);
+  }
+
+  // Attach change listeners once DOM is ready
+  document.addEventListener('DOMContentLoaded', () => {
+    document.querySelectorAll('.branch-cb').forEach(cb => {
+      cb.addEventListener('change', updateMergeBar);
+    });
+  });
 
   async function refresh() {
     try {
