@@ -1,0 +1,251 @@
+{#
+  Reusable jobs table component with inline streaming log panels.
+  Expects: jobs (list of job dicts)
+  Optional: jobs_full_page (bool) — if true, shows link back to dashboard
+#}
+<div class="card" id="jobs-card">
+  <div class="card-header d-flex justify-content-between align-items-center">
+    <span>Jobs (<span id="jobs-count">{{ jobs|length }}</span>)</span>
+    <div class="d-flex gap-2 align-items-center">
+      <button class="btn btn-sm btn-outline-secondary" id="master-log-toggle" onclick="toggleAllLogs()" style="display:none">
+        Show All Logs
+      </button>
+      <button class="btn btn-sm btn-outline-light" onclick="refreshJobs()">Refresh</button>
+      {% if jobs %}
+      <form method="POST" action="{{ url_for('delete_all_jobs') }}" class="d-inline">
+        <button type="submit" class="btn btn-sm btn-outline-danger"
+          onclick="return confirm('Delete all jobs?')">Delete All</button>
+      </form>
+      {% endif %}
+      {% if not jobs_full_page %}
+      <a href="{{ url_for('jobs_page') }}" class="btn btn-sm btn-outline-info">Full View</a>
+      {% endif %}
+    </div>
+  </div>
+  <div class="card-body p-0">
+    {% if jobs %}
+    <table class="table table-sm table-hover mb-0" id="jobs-table">
+      <thead>
+        <tr>
+          <th>Job</th>
+          <th>Status</th>
+          <th>Created</th>
+          <th></th>
+        </tr>
+      </thead>
+      <tbody id="jobs-tbody">
+        {% for job in jobs %}
+        <tr class="job-row" data-job-name="{{ job.name }}">
+          <td><code>{{ job.name }}</code></td>
+          <td><span class="badge badge-{{ job.state }}">{{ job.state }}</span></td>
+          <td><small>{{ job.created }}</small></td>
+          <td class="text-end text-nowrap">
+            <button class="btn btn-sm btn-outline-secondary log-toggle-btn" onclick="toggleJobLog('{{ job.name }}')" title="Toggle logs">
+              &#9654; Logs
+            </button>
+            <a href="{{ url_for('job_logs', job_name=job.name) }}" class="btn btn-sm btn-outline-light" title="Full log page">&#8599;</a>
+            <form method="POST" action="{{ url_for('delete_job', job_name=job.name) }}" class="d-inline">
+              <button type="submit" class="btn btn-sm btn-outline-danger">&times;</button>
+            </form>
+          </td>
+        </tr>
+        <tr class="log-panel-row" data-job-name="{{ job.name }}" style="display:none">
+          <td colspan="4" class="p-0">
+            <pre class="log-output mb-0 log-panel" id="log-panel-{{ job.name }}" style="max-height:40vh; margin:0; border-radius:0;">(connecting...)</pre>
+          </td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+    {% else %}
+    <p class="text-muted p-3 mb-0">No jobs running.</p>
+    {% endif %}
+  </div>
+</div>
+
+<script>
+(function() {
+  // ── Log streaming state ──────────────────────────────────────────────
+  const openStreams = {};  // jobName -> EventSource
+
+  function escapeHtml(text) {
+    const div = document.createElement('div');
+    div.textContent = text;
+    return div.innerHTML;
+  }
+
+  window.toggleJobLog = function(jobName) {
+    const panelRow = document.querySelector(`.log-panel-row[data-job-name="${jobName}"]`);
+    const btn = document.querySelector(`.job-row[data-job-name="${jobName}"] .log-toggle-btn`);
+    if (!panelRow) return;
+
+    const isOpen = panelRow.style.display !== 'none';
+    if (isOpen) {
+      // Close
+      panelRow.style.display = 'none';
+      if (btn) btn.innerHTML = '&#9654; Logs';
+      closeStream(jobName);
+    } else {
+      // Open
+      panelRow.style.display = '';
+      if (btn) btn.innerHTML = '&#9660; Logs';
+      openStream(jobName);
+    }
+    updateMasterToggle();
+  };
+
+  function openStream(jobName) {
+    if (openStreams[jobName]) return;
+
+    const panel = document.getElementById(`log-panel-${jobName}`);
+    if (!panel) return;
+    panel.textContent = '';
+
+    const es = new EventSource(`/api/jobs/${encodeURIComponent(jobName)}/logs/stream`);
+    openStreams[jobName] = es;
+
+    let userScrolledUp = false;
+    panel.addEventListener('scroll', function() {
+      const atBottom = panel.scrollHeight - panel.scrollTop - panel.clientHeight < 30;
+      userScrolledUp = !atBottom;
+    });
+
+    es.onmessage = function(e) {
+      panel.textContent += e.data + '\n';
+      if (!userScrolledUp) {
+        panel.scrollTop = panel.scrollHeight;
+      }
+    };
+
+    es.addEventListener('done', function() {
+      es.close();
+      delete openStreams[jobName];
+      panel.textContent += '\n--- stream ended ---\n';
+    });
+
+    es.onerror = function() {
+      es.close();
+      delete openStreams[jobName];
+      if (!panel.textContent.trim()) {
+        panel.textContent = '(no output yet — pod may still be starting)\n';
+      }
+    };
+  }
+
+  function closeStream(jobName) {
+    if (openStreams[jobName]) {
+      openStreams[jobName].close();
+      delete openStreams[jobName];
+    }
+  }
+
+  // ── Master toggle ────────────────────────────────────────────────────
+  window.toggleAllLogs = function() {
+    const rows = document.querySelectorAll('.log-panel-row');
+    const anyOpen = Array.from(rows).some(r => r.style.display !== 'none');
+    rows.forEach(r => {
+      const jobName = r.dataset.jobName;
+      if (anyOpen) {
+        r.style.display = 'none';
+        closeStream(jobName);
+        const btn = document.querySelector(`.job-row[data-job-name="${jobName}"] .log-toggle-btn`);
+        if (btn) btn.innerHTML = '&#9654; Logs';
+      } else {
+        r.style.display = '';
+        openStream(jobName);
+        const btn = document.querySelector(`.job-row[data-job-name="${jobName}"] .log-toggle-btn`);
+        if (btn) btn.innerHTML = '&#9660; Logs';
+      }
+    });
+    updateMasterToggle();
+  };
+
+  function updateMasterToggle() {
+    const masterBtn = document.getElementById('master-log-toggle');
+    const rows = document.querySelectorAll('.log-panel-row');
+    if (!masterBtn || !rows.length) return;
+    masterBtn.style.display = rows.length > 0 ? '' : 'none';
+    const anyOpen = Array.from(rows).some(r => r.style.display !== 'none');
+    masterBtn.textContent = anyOpen ? 'Hide All Logs' : 'Show All Logs';
+  }
+
+  // ── Smart refresh (update in-place, preserve open panels) ────────────
+  window.refreshJobs = async function() {
+    try {
+      const jobs = await fetch('/api/jobs').then(r => r.json());
+      const count = document.getElementById('jobs-count');
+      const tbody = document.getElementById('jobs-tbody');
+      if (count) count.textContent = jobs.length;
+      if (!tbody) return;
+
+      const existingNames = new Set();
+      const openNames = new Set(Object.keys(openStreams));
+
+      // Update existing rows or mark for removal
+      const currentJobRows = tbody.querySelectorAll('.job-row');
+      const jobMap = {};
+      jobs.forEach(j => { jobMap[j.name] = j; });
+
+      currentJobRows.forEach(row => {
+        const name = row.dataset.jobName;
+        existingNames.add(name);
+        if (jobMap[name]) {
+          // Update status badge in-place
+          const badge = row.querySelector('.badge');
+          if (badge) {
+            badge.className = `badge badge-${jobMap[name].state}`;
+            badge.textContent = jobMap[name].state;
+          }
+          const created = row.querySelector('small');
+          if (created) created.textContent = jobMap[name].created;
+        } else {
+          // Job no longer exists — remove row and its panel
+          const panelRow = tbody.querySelector(`.log-panel-row[data-job-name="${name}"]`);
+          closeStream(name);
+          if (panelRow) panelRow.remove();
+          row.remove();
+        }
+      });
+
+      // Add new jobs that don't exist yet
+      jobs.forEach(j => {
+        if (!existingNames.has(j.name)) {
+          const jobRow = document.createElement('tr');
+          jobRow.className = 'job-row';
+          jobRow.dataset.jobName = j.name;
+          jobRow.innerHTML = `
+            <td><code>${escapeHtml(j.name)}</code></td>
+            <td><span class="badge badge-${j.state}">${j.state}</span></td>
+            <td><small>${escapeHtml(j.created)}</small></td>
+            <td class="text-end text-nowrap">
+              <button class="btn btn-sm btn-outline-secondary log-toggle-btn" onclick="toggleJobLog('${escapeHtml(j.name)}')" title="Toggle logs">&#9654; Logs</button>
+              <a href="/jobs/${encodeURIComponent(j.name)}/logs" class="btn btn-sm btn-outline-light" title="Full log page">&#8599;</a>
+              <form method="POST" action="/jobs/${encodeURIComponent(j.name)}/delete" class="d-inline">
+                <button type="submit" class="btn btn-sm btn-outline-danger">&times;</button>
+              </form>
+            </td>`;
+
+          const panelRow = document.createElement('tr');
+          panelRow.className = 'log-panel-row';
+          panelRow.dataset.jobName = j.name;
+          panelRow.style.display = 'none';
+          panelRow.innerHTML = `
+            <td colspan="4" class="p-0">
+              <pre class="log-output mb-0 log-panel" id="log-panel-${j.name}" style="max-height:40vh; margin:0; border-radius:0;">(connecting...)</pre>
+            </td>`;
+
+          tbody.appendChild(jobRow);
+          tbody.appendChild(panelRow);
+        }
+      });
+
+      updateMasterToggle();
+    } catch (e) {
+      console.error('Job refresh failed:', e);
+    }
+  };
+
+  // Show master toggle on load if there are jobs
+  document.addEventListener('DOMContentLoaded', updateMasterToggle);
+})();
+</script>

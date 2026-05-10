@@ -35,17 +35,77 @@ function getFileTree(dir, maxDepth = 3, depth = 0) {
   return entries;
 }
 
+function runCapture(cmd, opts = {}) {
+  return execSync(cmd, { encoding: "utf-8", ...opts }).trim();
+}
+
 async function main() {
   console.log(`[task-${taskId}] Starting agent...`);
 
-  // Repo is baked into the image at /workspace — add git server as push remote
-  run(`git remote add pushremote ${gitRepoUrl}`, { cwd: workspaceDir });
+  // ── Early setup (needed before preflight can commit) ─────────────
   // Disable LFS hooks — git-lfs isn't installed in the container image and the
   // post-checkout hook would otherwise exit 1, causing execSync to throw.
   run(`git config --local core.hooksPath /dev/null`, { cwd: workspaceDir });
-  run(`git checkout -b ${branchName}`, { cwd: workspaceDir });
   run(`git config user.email "copilot-worker@local"`, { cwd: workspaceDir });
   run(`git config user.name "Copilot Worker ${taskId}"`, { cwd: workspaceDir });
+
+  // ── Pre-flight checks ──────────────────────────────────────────────
+  console.log(`[task-${taskId}] Running pre-flight checks...`);
+
+  // 1. Workspace is a git repo
+  try {
+    runCapture("git rev-parse --git-dir", { cwd: workspaceDir });
+    console.log(`[task-${taskId}] ✓ Workspace is a git repository`);
+  } catch {
+    console.error(`[task-${taskId}] PREFLIGHT FAIL: ${workspaceDir} is not a git repository`);
+    process.exit(1);
+  }
+
+  // 2. Can create a branch and commit
+  try {
+    runCapture("git checkout -b __preflight_test__", { cwd: workspaceDir });
+    runCapture('git commit --allow-empty -m "preflight test commit"', { cwd: workspaceDir });
+    console.log(`[task-${taskId}] ✓ Can branch and commit`);
+  } catch (e) {
+    console.error(`[task-${taskId}] PREFLIGHT FAIL: cannot create branch or commit — ${e.message}`);
+    process.exit(1);
+  }
+
+  // 3. Add push remote and verify we can reach the git server
+  try {
+    runCapture(`git remote add pushremote ${gitRepoUrl}`, { cwd: workspaceDir });
+  } catch {
+    // remote may already exist from a previous run
+    runCapture(`git remote set-url pushremote ${gitRepoUrl}`, { cwd: workspaceDir });
+  }
+  try {
+    runCapture("git ls-remote --exit-code pushremote", { cwd: workspaceDir });
+    console.log(`[task-${taskId}] ✓ Git server reachable at ${gitRepoUrl}`);
+  } catch {
+    console.error(`[task-${taskId}] PREFLIGHT FAIL: cannot reach git server at ${gitRepoUrl}`);
+    process.exit(1);
+  }
+
+  // 4. Actually push the test branch to verify push works end-to-end
+  try {
+    runCapture("git push --force pushremote __preflight_test__", { cwd: workspaceDir });
+    console.log(`[task-${taskId}] ✓ Test push succeeded`);
+  } catch (e) {
+    console.error(`[task-${taskId}] PREFLIGHT FAIL: push rejected — ${e.message}`);
+    process.exit(1);
+  }
+
+  // 5. Clean up: delete remote test branch and switch back
+  try {
+    runCapture("git push pushremote --delete __preflight_test__", { cwd: workspaceDir });
+  } catch { /* best-effort cleanup */ }
+  runCapture("git checkout -", { cwd: workspaceDir });
+  runCapture("git branch -D __preflight_test__", { cwd: workspaceDir });
+
+  console.log(`[task-${taskId}] Pre-flight checks passed.`);
+
+  // ── Setup ──────────────────────────────────────────────────────────
+  run(`git checkout -b ${branchName}`, { cwd: workspaceDir });
 
   // Build prompt with file tree context
   const fileTree = getFileTree(workspaceDir);
@@ -60,11 +120,11 @@ async function main() {
   const session = await client.createSession({
     onPermissionRequest: approveAll,
     workingDirectory: workspaceDir,
+    gitHubToken: process.env.GITHUB_TOKEN,
   });
 
   console.log(`[task-${taskId}] Session created, sending prompt...`);
-
-  const reply = await session.sendAndWait({ prompt: taskPrompt });
+  const reply = await session.sendAndWait({ prompt: taskPrompt }, 600_000); // 10 minutes
   const content = reply?.data?.content ?? "(no response)";
 
   console.log(`[task-${taskId}] Response: ${content}`);

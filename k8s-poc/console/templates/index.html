@@ -6,77 +6,79 @@
   <!-- Left: Dispatch form -->
   <div class="col-lg-5 mb-4">
     <div class="card">
-      <div class="card-header">Dispatch Tasks</div>
+      <div class="card-header">
+        <ul class="nav nav-tabs card-header-tabs" role="tablist">
+          <li class="nav-item">
+            <button class="nav-link active" data-bs-toggle="tab" data-bs-target="#simple-tab" type="button">Simple</button>
+          </li>
+          <li class="nav-item">
+            <button class="nav-link" data-bs-toggle="tab" data-bs-target="#template-tab" type="button">Template</button>
+          </li>
+        </ul>
+      </div>
       <div class="card-body">
-        <form method="POST" action="{{ url_for('dispatch') }}">
-          <div class="mb-3">
-            <label for="prompt" class="form-label">Prompt</label>
-            <textarea class="form-control" id="prompt" name="prompt" rows="6"
-              placeholder="Describe the task for each agent...">You have access to a codebase. Analyze the code and provide a concise summary: what it does, the main technologies, and how it is structured.</textarea>
+        <div class="tab-content">
+          <!-- Simple mode -->
+          <div class="tab-pane fade show active" id="simple-tab">
+            <form method="POST" action="{{ url_for('dispatch') }}">
+              <div class="mb-3">
+                <label for="prompt" class="form-label">Prompt</label>
+                <textarea class="form-control" id="prompt" name="prompt" rows="6"
+                  placeholder="Describe the task for each agent...">You have access to a codebase. Analyze the code and provide a concise summary: what it does, the main technologies, and how it is structured.</textarea>
+              </div>
+              <div class="row mb-3">
+                <div class="col">
+                  <label for="num_tasks" class="form-label">Number of tasks</label>
+                  <input type="number" class="form-control" id="num_tasks" name="num_tasks" value="3" min="1" max="50">
+                </div>
+              </div>
+              <div class="mb-3 form-check">
+                <input type="checkbox" class="form-check-input" id="cleanup" name="cleanup" value="1">
+                <label class="form-check-label" for="cleanup">Delete existing jobs first</label>
+              </div>
+              <button type="submit" class="btn btn-primary">Launch</button>
+            </form>
           </div>
-          <div class="row mb-3">
-            <div class="col">
-              <label for="num_tasks" class="form-label">Number of tasks</label>
-              <input type="number" class="form-control" id="num_tasks" name="num_tasks" value="3" min="1" max="50">
-            </div>
+          <!-- Template mode -->
+          <div class="tab-pane fade" id="template-tab">
+            <form method="POST" action="{{ url_for('dispatch_template') }}">
+              <div class="mb-3">
+                <label for="tpl-template" class="form-label">Prompt Template</label>
+                <textarea class="form-control" id="tpl-template" name="template" rows="6"
+                  placeholder="Use {item} as the placeholder, e.g.&#10;&#10;Investigate {item}.java and write a migration plan..."></textarea>
+                <div class="form-text">Use <code>{item}</code> (or custom placeholder) — replaced once per work list entry.</div>
+              </div>
+              <div class="mb-3">
+                <label for="tpl-work-list" class="form-label">Work List</label>
+                <textarea class="form-control" id="tpl-work-list" name="work_list" rows="5"
+                  placeholder="One item per line, e.g.&#10;EditMedicationAction&#10;ViewDiaryAction&#10;LibrarySearchAction"></textarea>
+                <div class="form-text">One item per line. Each line becomes a separate agent job.</div>
+              </div>
+              <div class="row mb-3">
+                <div class="col-auto">
+                  <label for="tpl-placeholder" class="form-label">Placeholder name</label>
+                  <input type="text" class="form-control" id="tpl-placeholder" name="placeholder" value="item" style="max-width:150px">
+                </div>
+                <div class="col d-flex align-items-end">
+                  <span class="form-text" id="tpl-count-label"></span>
+                </div>
+              </div>
+              <div class="mb-3 form-check">
+                <input type="checkbox" class="form-check-input" id="tpl-cleanup" name="cleanup" value="1">
+                <label class="form-check-label" for="tpl-cleanup">Delete existing jobs first</label>
+              </div>
+              <button type="submit" class="btn btn-primary" id="tpl-launch-btn" disabled>Launch</button>
+              <button type="button" class="btn btn-outline-warning ms-2" onclick="loadMigrationPreset()">Load Migration Plans</button>
+            </form>
           </div>
-          <div class="mb-3 form-check">
-            <input type="checkbox" class="form-check-input" id="cleanup" name="cleanup" value="1">
-            <label class="form-check-label" for="cleanup">Delete existing jobs first</label>
-          </div>
-          <button type="submit" class="btn btn-primary">Launch</button>
-        </form>
+        </div>
       </div>
     </div>
   </div>
 
   <!-- Right: Jobs -->
   <div class="col-lg-7 mb-4">
-    <div class="card">
-      <div class="card-header d-flex justify-content-between align-items-center">
-        <span>Jobs (<span id="jobs-count">{{ jobs|length }}</span>)</span>
-        <div>
-          <button class="btn btn-sm btn-outline-light" onclick="location.reload()">Refresh</button>
-          {% if jobs %}
-          <form method="POST" action="{{ url_for('delete_all_jobs') }}" class="d-inline">
-            <button type="submit" class="btn btn-sm btn-outline-danger"
-              onclick="return confirm('Delete all jobs?')">Delete All</button>
-          </form>
-          {% endif %}
-        </div>
-      </div>
-      <div class="card-body p-0">
-        {% if jobs %}
-        <table class="table table-sm table-hover mb-0">
-          <thead>
-            <tr>
-              <th>Job</th>
-              <th>Status</th>
-              <th>Created</th>
-              <th></th>
-            </tr>
-          </thead>
-          <tbody id="jobs-tbody">
-            {% for job in jobs %}
-            <tr>
-              <td><code>{{ job.name }}</code></td>
-              <td><span class="badge badge-{{ job.state }}">{{ job.state }}</span></td>
-              <td><small>{{ job.created }}</small></td>
-              <td class="text-end">
-                <a href="{{ url_for('job_logs', job_name=job.name) }}" class="btn btn-sm btn-outline-light">Logs</a>
-                <form method="POST" action="{{ url_for('delete_job', job_name=job.name) }}" class="d-inline">
-                  <button type="submit" class="btn btn-sm btn-outline-danger">&times;</button>
-                </form>
-              </td>
-            </tr>
-            {% endfor %}
-          </tbody>
-        </table>
-        {% else %}
-        <p class="text-muted p-3 mb-0">No jobs running.</p>
-        {% endif %}
-      </div>
-    </div>
+    {% include "_jobs_table.html" %}
   </div>
 </div>
 
@@ -154,26 +156,22 @@
 <script>
   const badgeClass = s => `badge badge-${s}`;
 
-  function renderJobs(jobs) {
-    const tbody = document.getElementById('jobs-tbody');
-    const count = document.getElementById('jobs-count');
-    count.textContent = jobs.length;
-    if (!jobs.length) {
-      tbody.innerHTML = '<tr><td colspan="4" class="text-muted p-3">No jobs running.</td></tr>';
-      return;
+  async function loadMigrationPreset() {
+    try {
+      const r = await fetch('/api/preset/migration');
+      const data = await r.json();
+      // Switch to template tab
+      const tab = document.querySelector('[data-bs-target="#template-tab"]');
+      bootstrap.Tab.getOrCreateInstance(tab).show();
+      // Fill fields
+      document.getElementById('tpl-template').value = data.template;
+      document.getElementById('tpl-work-list').value = data.work_list;
+      document.getElementById('tpl-placeholder').value = data.placeholder;
+      // Trigger state update
+      document.getElementById('tpl-work-list').dispatchEvent(new Event('input'));
+    } catch (e) {
+      alert('Failed to load preset: ' + e);
     }
-    tbody.innerHTML = jobs.map(j => `
-      <tr>
-        <td><code>${j.name}</code></td>
-        <td><span class="${badgeClass(j.state)}">${j.state}</span></td>
-        <td><small>${j.created}</small></td>
-        <td class="text-end">
-          <a href="/jobs/${j.name}/logs" class="btn btn-sm btn-outline-light">Logs</a>
-          <form method="POST" action="/jobs/${j.name}/delete" class="d-inline">
-            <button type="submit" class="btn btn-sm btn-outline-danger">&times;</button>
-          </form>
-        </td>
-      </tr>`).join('');
   }
 
   function renderBranches(branches) {
@@ -256,15 +254,31 @@
     document.querySelectorAll('.branch-cb').forEach(cb => {
       cb.addEventListener('change', updateMergeBar);
     });
+
+    // Template mode: update item count and enable/disable launch
+    const workList = document.getElementById('tpl-work-list');
+    const tplText = document.getElementById('tpl-template');
+    const countLabel = document.getElementById('tpl-count-label');
+    const launchBtn = document.getElementById('tpl-launch-btn');
+
+    function updateTemplateState() {
+      const items = workList.value.split('\n').filter(l => l.trim()).length;
+      const hasTemplate = tplText.value.trim().length > 0;
+      countLabel.textContent = items ? `${items} item${items !== 1 ? 's' : ''} → ${items} job${items !== 1 ? 's' : ''}` : '';
+      launchBtn.disabled = !(items > 0 && hasTemplate);
+      launchBtn.textContent = items > 0 ? `Launch ${items} Job${items !== 1 ? 's' : ''}` : 'Launch';
+    }
+
+    if (workList) workList.addEventListener('input', updateTemplateState);
+    if (tplText) tplText.addEventListener('input', updateTemplateState);
   });
 
   async function refresh() {
     try {
-      const [jobs, branches] = await Promise.all([
-        fetch('/api/jobs').then(r => r.json()),
+      const [_, branches] = await Promise.all([
+        refreshJobs(),
         fetch('/api/branches').then(r => r.json()),
       ]);
-      renderJobs(jobs);
       renderBranches(branches);
     } catch (e) {
       console.error('Refresh failed:', e);

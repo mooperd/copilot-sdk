@@ -34,8 +34,10 @@ echo "▶ Building agent image..."
 echo "  Copying repo into build context..."
 rm -rf "$SCRIPT_DIR/workspace"
 GIT_LFS_SKIP_SMUDGE=1 git clone --depth 1 "file://$REPO_PATH" "$SCRIPT_DIR/workspace"
+LOCAL_BRANCH="$(cd "$SCRIPT_DIR/workspace" && git branch --show-current)"
+LOCAL_COMMIT="$(cd "$SCRIPT_DIR/workspace" && git rev-parse HEAD)"
 docker build -t copilot-poc-agent:latest "$SCRIPT_DIR"
-rm -rf "$SCRIPT_DIR/workspace"
+# Keep workspace around for step 5 (git-server copy)
 echo ""
 
 # ── 3. K8s secrets ──
@@ -58,26 +60,29 @@ kubectl rollout restart deployment/git-server
 kubectl rollout status deployment/git-server --timeout=120s
 echo ""
 
-# ── 5. Push repo to git server ──
-echo "▶ Pushing repo to git server..."
-lsof -ti tcp:2222 | xargs kill 2>/dev/null || true
-sleep 1
+# ── 5. Copy shallow clone to git server via tar + kubectl cp ──
+echo "▶ Copying repo to git server..."
+kubectl wait --for=condition=ready pod -l app=git-server --timeout=60s
 
-kubectl port-forward svc/git-server 2222:22 &
-PF_PID=$!
-sleep 2
+# Tar the shallow .git directory and pipe it into the pod's bare repo
+tar -C "$SCRIPT_DIR/workspace/.git" -cf - . | kubectl exec -i deployment/git-server -- bash -c '
+  rm -rf /home/git/repo.git/* &&
+  tar -C /home/git/repo.git -xf - 2>/dev/null &&
+  chown -R git:git /home/git/repo.git
+'
+kubectl exec deployment/git-server -- git config --global --add safe.directory /home/git/repo.git
+kubectl exec deployment/git-server -- git -C /home/git/repo.git symbolic-ref HEAD "refs/heads/$LOCAL_BRANCH"
+rm -rf "$SCRIPT_DIR/workspace"
+echo "  ✓ Repo copied"
 
-export GIT_SSH_COMMAND="ssh -i $KEY_DIR/id_ed25519 -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -p 2222"
-export GIT_LFS_SKIP_PUSH=1
-
-cd "$REPO_PATH"
-LOCAL_BRANCH="$(git branch --show-current)"
-git remote remove k8s-git 2>/dev/null || true
-git remote add k8s-git "git@127.0.0.1:/home/git/repo.git"
-git push k8s-git "$LOCAL_BRANCH:$LOCAL_BRANCH" --force
-
-kill $PF_PID 2>/dev/null || true
-wait $PF_PID 2>/dev/null || true
+# Verify: confirm HEAD matches local
+COMMIT=$(kubectl exec deployment/git-server -- git -C /home/git/repo.git rev-parse "refs/heads/$LOCAL_BRANCH" 2>/dev/null)
+if [ "$COMMIT" = "$LOCAL_COMMIT" ]; then
+  echo "  ✓ Verified: remote HEAD matches local ($COMMIT)"
+else
+  echo "  ✗ MISMATCH: local=$LOCAL_COMMIT remote=$COMMIT"
+  exit 1
+fi
 echo ""
 
 # ── 6. Clean up previous jobs and launch new ones ──

@@ -9,14 +9,23 @@ import subprocess
 import uuid
 from pathlib import Path
 
-from flask import Flask, render_template, request, redirect, url_for, jsonify
+from flask import Flask, render_template, request, redirect, url_for, jsonify, Response, stream_with_context
+from kubernetes import client as k8s_client, config as k8s_config
 
 app = Flask(__name__)
+
+# ── K8s Python client setup ──────────────────────────────────────────────
+try:
+    k8s_config.load_incluster_config()
+except k8s_config.ConfigException:
+    k8s_config.load_kube_config()
+k8s_v1 = k8s_client.CoreV1Api()
 
 SCRIPT_DIR = Path(__file__).resolve().parent.parent  # k8s-poc/
 JOB_TEMPLATE = SCRIPT_DIR / "job-template.yaml"
 SSH_KEY = SCRIPT_DIR / "git-plus-ssh" / ".ssh-keys" / "id_ed25519"
 LOCAL_REPO = Path(os.environ.get("LOCAL_REPO", Path.home() / "Documents" / "GitHub" / "phr"))
+ACTIONS_LIST = SCRIPT_DIR / "Actions_list.txt"
 
 
 def kubectl(*args: str) -> str:
@@ -132,6 +141,55 @@ def dispatch():
     return redirect(url_for("index"))
 
 
+@app.route("/dispatch-template", methods=["POST"])
+def dispatch_template():
+    template = request.form.get("template", "").strip()
+    work_list_raw = request.form.get("work_list", "").strip()
+    placeholder = request.form.get("placeholder", "item").strip() or "item"
+
+    items = [line.strip() for line in work_list_raw.splitlines() if line.strip()]
+    if not items or not template:
+        return redirect(url_for("index"))
+
+    if request.form.get("cleanup"):
+        kubectl("delete", "jobs", "-l", "app=copilot-poc", "--ignore-not-found")
+
+    batch_prefix = uuid.uuid4().hex[:6]
+    for i, item in enumerate(items, 1):
+        # Sanitize item for use in K8s job name (lowercase alphanum + dash)
+        safe_name = re.sub(r'[^a-z0-9]+', '-', item.lower()).strip('-')[:40]
+        task_id = f"{batch_prefix}-{safe_name}"
+        prompt = template.replace(f"{{{placeholder}}}", item)
+        dispatch_task(task_id, prompt)
+
+    return redirect(url_for("index"))
+
+
+@app.route("/api/preset/migration")
+def preset_migration():
+    """Return the migration template and work list for pre-filling the template tab."""
+    # Read the prompt template from the migrate-task-builder TEMPLATE
+    from importlib.util import spec_from_file_location, module_from_spec
+    builder_path = SCRIPT_DIR / "migrate-task-builder.py"
+    spec = spec_from_file_location("migrate_task_builder", builder_path)
+    mod = module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    # The raw TEMPLATE has {action_name} as placeholder and {{ / }} for literal braces.
+    # Convert doubled braces to single (since we use str.replace, not str.format).
+    template_text = mod.TEMPLATE.replace("{{", "{").replace("}}", "}")
+
+    # Read work list
+    work_list = ""
+    if ACTIONS_LIST.exists():
+        work_list = ACTIONS_LIST.read_text()
+
+    return jsonify({
+        "template": template_text.strip(),
+        "placeholder": "action_name",
+        "work_list": work_list.strip(),
+    })
+
+
 @app.route("/jobs/<job_name>/logs")
 def job_logs(job_name: str):
     logs = get_job_logs(job_name)
@@ -158,6 +216,64 @@ def api_jobs():
 @app.route("/api/branches")
 def api_branches():
     return jsonify(get_branches())
+
+
+# ── SSE log streaming ────────────────────────────────────────────────────
+
+def _find_pod_for_job(job_name: str):
+    """Find a pod belonging to the given job."""
+    pods = k8s_v1.list_namespaced_pod(
+        namespace="default",
+        label_selector=f"job-name={job_name}",
+    )
+    if pods.items:
+        return pods.items[0].metadata.name
+    return None
+
+
+@app.route("/api/jobs/<job_name>/logs/stream")
+def stream_job_logs(job_name: str):
+    """SSE endpoint that streams logs from a job's pod."""
+    if not re.match(r'^[\w.-]+$', job_name):
+        return "Invalid job name", 400
+
+    pod_name = _find_pod_for_job(job_name)
+    if not pod_name:
+        return "Pod not found", 404
+
+    def generate():
+        try:
+            stream = k8s_v1.read_namespaced_pod_log(
+                name=pod_name,
+                namespace="default",
+                follow=True,
+                tail_lines=200,
+                _preload_content=False,
+            )
+            for line in stream:
+                text = line.decode("utf-8", errors="replace").rstrip("\n")
+                yield f"data: {text}\n\n"
+        except Exception as e:
+            yield f"data: [error: {e}]\n\n"
+        finally:
+            yield "event: done\ndata: stream-ended\n\n"
+
+    return Response(
+        stream_with_context(generate()),
+        mimetype="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "X-Accel-Buffering": "no",
+        },
+    )
+
+
+# ── Dedicated jobs page ──────────────────────────────────────────────────
+
+@app.route("/jobs")
+def jobs_page():
+    jobs = get_jobs()
+    return render_template("jobs.html", jobs=jobs)
 
 
 # ── Git operations on local repo ──────────────────────────────────────────
