@@ -93,7 +93,6 @@
         </button>
       </div>
       <div class="card-body p-0">
-        {% if branches %}
         <form method="POST" action="{{ url_for('git_merge') }}" id="merge-form">
           <table class="table table-sm table-hover mb-0">
             <thead>
@@ -107,37 +106,19 @@
               </tr>
             </thead>
             <tbody id="branches-tbody">
-              {% for b in branches %}
-              <tr>
-                <td>
-                  {% if b.name != 'main' and b.name != 'master' %}
-                  <input type="checkbox" name="branches" value="{{ b.name }}" class="branch-cb">
-                  {% endif %}
-                </td>
-                <td><code>{{ b.name }}</code></td>
-                <td><code>{{ b.commit }}</code></td>
-                <td><small>{{ b.date }}</small></td>
-                <td>{{ b.subject }}</td>
-                <td>
-                  {% if b.name != 'main' and b.name != 'master' %}
-                  <a href="{{ url_for('git_diff', branch=b.name) }}" class="btn btn-sm btn-outline-light">Diff</a>
-                  {% endif %}
-                </td>
-              </tr>
-              {% endfor %}
             </tbody>
           </table>
           <div class="p-3 d-flex align-items-center gap-2" id="merge-bar" style="display:none!important">
-            <input type="text" name="target_branch" class="form-control form-control-sm" style="max-width:300px"
+            <input type="text" name="target_branch" id="target-branch" class="form-control form-control-sm" style="max-width:300px"
               placeholder="Target branch (auto-generated if empty)">
             <button type="submit" class="btn btn-sm btn-success" id="merge-btn" disabled>
               Merge Selected
             </button>
+            <button type="button" class="btn btn-sm btn-outline-danger" id="delete-btn" onclick="deleteSelected()" disabled>
+              Delete Selected
+            </button>
           </div>
         </form>
-        {% else %}
-        <p class="text-muted p-3 mb-0">No branches found (is the git server running?).</p>
-        {% endif %}
       </div>
     </div>
 
@@ -154,20 +135,28 @@
 
 {% block scripts %}
 <script>
-  const badgeClass = s => `badge badge-${s}`;
+  const initialBranches = {{ branches | tojson }};
+
+  function escapeHtml(text) {
+    const div = document.createElement('div');
+    div.textContent = text;
+    return div.innerHTML;
+  }
+
+  function getBranchGroup(name) {
+    const m = name.match(/^task\/(.+?)(?:--w\d+)?$/);
+    return m ? m[1] : null;
+  }
 
   async function loadMigrationPreset() {
     try {
       const r = await fetch('/api/preset/migration');
       const data = await r.json();
-      // Switch to template tab
       const tab = document.querySelector('[data-bs-target="#template-tab"]');
       bootstrap.Tab.getOrCreateInstance(tab).show();
-      // Fill fields
       document.getElementById('tpl-template').value = data.template;
       document.getElementById('tpl-work-list').value = data.work_list;
       document.getElementById('tpl-placeholder').value = data.placeholder;
-      // Trigger state update
       document.getElementById('tpl-work-list').dispatchEvent(new Event('input'));
     } catch (e) {
       alert('Failed to load preset: ' + e);
@@ -178,40 +167,220 @@
     const tbody = document.getElementById('branches-tbody');
     const count = document.getElementById('branches-count');
     count.textContent = branches.length;
+
+    const checked = new Set();
+    document.querySelectorAll('.branch-cb:checked').forEach(cb => checked.add(cb.value));
+
+    // Preserve expanded groups
+    const expandedGroups = new Set();
+    document.querySelectorAll('.group-row').forEach(r => {
+      if (r.style.display !== 'none') expandedGroups.add(r.dataset.group);
+    });
+
     if (!branches.length) {
       tbody.innerHTML = '<tr><td colspan="6" class="text-muted p-3">No branches found.</td></tr>';
       return;
     }
-    tbody.innerHTML = branches.map(b => {
-      const isDefault = b.name === 'main' || b.name === 'master';
-      return `
-      <tr>
-        <td>${isDefault ? '' : `<input type="checkbox" name="branches" value="${b.name}" class="branch-cb" onchange="updateMergeBar()">`}</td>
-        <td><code>${b.name}</code></td>
-        <td><code>${b.commit}</code></td>
-        <td><small>${b.date}</small></td>
-        <td>${b.subject}</td>
-        <td>${isDefault ? '' : `<a href="/git/diff/${b.name}" class="btn btn-sm btn-outline-light">Diff</a>`}</td>
+
+    // Group branches by proquint job ID
+    const groups = {};
+    const groupOrder = [];
+    const ungrouped = [];
+
+    branches.forEach(b => {
+      const group = getBranchGroup(b.name);
+      if (group) {
+        if (!groups[group]) { groups[group] = []; groupOrder.push(group); }
+        groups[group].push(b);
+      } else {
+        ungrouped.push(b);
+      }
+    });
+
+    // Sort workers numerically within each group
+    groupOrder.forEach(group => {
+      groups[group].sort((a, b) => {
+        const aW = a.name.match(/--w(\d+)$/);
+        const bW = b.name.match(/--w(\d+)$/);
+        if (!aW && bW) return -1;
+        if (aW && !bW) return 1;
+        if (aW && bW) return parseInt(aW[1]) - parseInt(bW[1]);
+        return a.name.localeCompare(b.name);
+      });
+    });
+
+    let html = '';
+
+    // Ungrouped branches (develop, main, etc.)
+    ungrouped.forEach(b => {
+      const isDefault = b.name === 'main' || b.name === 'master' || b.name === 'develop';
+      html += `<tr>
+        <td>${isDefault ? '' : `<input type="checkbox" name="branches" value="${escapeHtml(b.name)}" class="branch-cb" onchange="updateMergeBar()">`}</td>
+        <td><code>${escapeHtml(b.name)}</code></td>
+        <td><code>${escapeHtml(b.commit)}</code></td>
+        <td><small>${escapeHtml(b.date)}</small></td>
+        <td>${escapeHtml(b.subject)}</td>
+        <td></td>
       </tr>`;
-    }).join('');
+    });
+
+    // Grouped branches with collapsible headers
+    groupOrder.forEach(group => {
+      const groupBranches = groups[group];
+      const workers = groupBranches.filter(b => /--w\d+$/.test(b.name));
+      const allChecked = groupBranches.length > 0 && groupBranches.every(b => checked.has(b.name));
+      const anyChecked = groupBranches.some(b => checked.has(b.name));
+      const safeGroup = escapeHtml(group);
+
+      const isExpanded = expandedGroups.has(group);
+      const arrow = isExpanded ? '&#9660;' : '&#9654;';
+
+      html += `<tr class="group-header table-active" data-group="${safeGroup}">
+        <td><input type="checkbox" class="group-cb" data-group="${safeGroup}"
+          onchange="toggleGroup('${safeGroup}')" ${allChecked ? 'checked' : ''} ${anyChecked && !allChecked ? 'indeterminate' : ''}></td>
+        <td colspan="3">
+          <span class="group-expand-btn d-inline-block me-1" data-group="${safeGroup}"
+            onclick="toggleGroupRows('${safeGroup}')" role="button">${arrow}</span>
+          <strong>${safeGroup}</strong>
+          <span class="text-body-secondary ms-1">(${workers.length} worker${workers.length !== 1 ? 's' : ''})</span>
+        </td>
+        <td></td>
+        <td class="text-end text-nowrap">
+          <button type="button" class="btn btn-sm btn-outline-danger" onclick="deleteGroup('${safeGroup}')">Delete Group</button>
+        </td>
+      </tr>`;
+
+      groupBranches.forEach(b => {
+        const isChecked = checked.has(b.name) ? 'checked' : '';
+        const rowDisplay = isExpanded ? '' : 'display:none';
+        html += `<tr class="group-row" data-group="${safeGroup}" style="${rowDisplay}">
+          <td><input type="checkbox" name="branches" value="${escapeHtml(b.name)}"
+            class="branch-cb" data-group="${safeGroup}"
+            onchange="updateGroupCheckbox('${safeGroup}'); updateMergeBar()" ${isChecked}></td>
+          <td><code class="ps-3">${escapeHtml(b.name)}</code></td>
+          <td><code>${escapeHtml(b.commit)}</code></td>
+          <td><small>${escapeHtml(b.date)}</small></td>
+          <td>${escapeHtml(b.subject)}</td>
+          <td><a href="/git/diff/${encodeURIComponent(b.name)}" class="btn btn-sm btn-outline-light">Diff</a></td>
+        </tr>`;
+      });
+    });
+
+    tbody.innerHTML = html;
+
+    // Set indeterminate state via JS (can't set via HTML attribute)
+    groupOrder.forEach(group => {
+      const groupCb = document.querySelector(`.group-cb[data-group="${group}"]`);
+      if (groupCb) {
+        const cbs = document.querySelectorAll(`.branch-cb[data-group="${group}"]`);
+        const all = Array.from(cbs).every(cb => cb.checked);
+        const any = Array.from(cbs).some(cb => cb.checked);
+        groupCb.checked = all;
+        groupCb.indeterminate = any && !all;
+      }
+    });
+
+    updateMergeBar();
   }
 
   function toggleAll(el) {
     document.querySelectorAll('.branch-cb').forEach(cb => { cb.checked = el.checked; });
+    document.querySelectorAll('.group-cb').forEach(cb => { cb.checked = el.checked; cb.indeterminate = false; });
     updateMergeBar();
   }
 
+  function toggleGroup(group) {
+    const groupCb = document.querySelector(`.group-cb[data-group="${group}"]`);
+    const isChecked = groupCb.checked;
+    groupCb.indeterminate = false;
+    document.querySelectorAll(`.branch-cb[data-group="${group}"]`).forEach(cb => {
+      cb.checked = isChecked;
+    });
+    updateMergeBar();
+  }
+
+  function toggleGroupRows(group) {
+    const rows = document.querySelectorAll(`.group-row[data-group="${group}"]`);
+    const btn = document.querySelector(`.group-expand-btn[data-group="${group}"]`);
+    const anyVisible = Array.from(rows).some(r => r.style.display !== 'none');
+    rows.forEach(r => { r.style.display = anyVisible ? 'none' : ''; });
+    if (btn) btn.innerHTML = anyVisible ? '&#9654;' : '&#9660;';
+  }
+
+  function updateGroupCheckbox(group) {
+    const cbs = document.querySelectorAll(`.branch-cb[data-group="${group}"]`);
+    const groupCb = document.querySelector(`.group-cb[data-group="${group}"]`);
+    if (groupCb) {
+      const allChecked = Array.from(cbs).every(cb => cb.checked);
+      const anyChecked = Array.from(cbs).some(cb => cb.checked);
+      groupCb.checked = allChecked;
+      groupCb.indeterminate = anyChecked && !allChecked;
+    }
+  }
+
   function updateMergeBar() {
-    const checked = document.querySelectorAll('.branch-cb:checked').length;
+    const checkedCbs = document.querySelectorAll('.branch-cb:checked');
+    const checked = checkedCbs.length;
     const bar = document.getElementById('merge-bar');
     const btn = document.getElementById('merge-btn');
+    const deleteBtn = document.getElementById('delete-btn');
+    const targetInput = document.getElementById('target-branch');
+
     if (bar) {
-      bar.style.display = checked > 0 ? 'flex' : 'none';
       bar.style.setProperty('display', checked > 0 ? 'flex' : 'none', 'important');
     }
     if (btn) {
       btn.disabled = checked === 0;
       btn.textContent = checked > 0 ? `Merge ${checked} Branch${checked > 1 ? 'es' : ''}` : 'Merge Selected';
+    }
+    if (deleteBtn) {
+      deleteBtn.disabled = checked === 0;
+      deleteBtn.textContent = checked > 0 ? `Delete ${checked}` : 'Delete Selected';
+    }
+
+    // Auto-fill target with proquint when all selected branches share the same group
+    if (targetInput) {
+      if (checked === 0) {
+        if (!targetInput.dataset.userEdited) targetInput.value = '';
+        delete targetInput.dataset.userEdited;
+      } else if (!targetInput.dataset.userEdited) {
+        const groups = new Set();
+        checkedCbs.forEach(cb => { if (cb.dataset.group) groups.add(cb.dataset.group); });
+        targetInput.value = groups.size === 1 ? groups.values().next().value : '';
+      }
+    }
+  }
+
+  async function deleteGroup(group) {
+    const cbs = document.querySelectorAll(`.branch-cb[data-group="${group}"]`);
+    const branches = Array.from(cbs).map(cb => cb.value);
+    if (!confirm(`Delete all ${branches.length} branches in group "${group}"?`)) return;
+    await doDeleteBranches(branches);
+  }
+
+  async function deleteSelected() {
+    const cbs = document.querySelectorAll('.branch-cb:checked');
+    const branches = Array.from(cbs).map(cb => cb.value);
+    if (!branches.length) return;
+    if (!confirm(`Delete ${branches.length} selected branch${branches.length > 1 ? 'es' : ''}?`)) return;
+    await doDeleteBranches(branches);
+  }
+
+  async function doDeleteBranches(branches) {
+    try {
+      const r = await fetch('/api/branches/delete', {
+        method: 'POST',
+        headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({branches}),
+      });
+      const data = await r.json();
+      if (data.errors && data.errors.length) {
+        alert('Some branches failed to delete:\n' + data.errors.join('\n'));
+      }
+      const fresh = await fetch('/api/branches').then(r => r.json());
+      renderBranches(fresh);
+    } catch (e) {
+      alert('Delete error: ' + e);
     }
   }
 
@@ -227,7 +396,7 @@
         const list = document.getElementById('local-branches-list');
         card.style.display = 'block';
         list.innerHTML = data.branches.map(b =>
-          `<li class="list-group-item">${b}</li>`
+          `<li class="list-group-item">${escapeHtml(b)}</li>`
         ).join('');
         btn.textContent = `Fetched ${data.branches.length} branches`;
         btn.classList.remove('btn-outline-info');
@@ -249,13 +418,14 @@
     }, 3000);
   }
 
-  // Attach change listeners once DOM is ready
   document.addEventListener('DOMContentLoaded', () => {
-    document.querySelectorAll('.branch-cb').forEach(cb => {
-      cb.addEventListener('change', updateMergeBar);
-    });
+    renderBranches(initialBranches);
 
-    // Template mode: update item count and enable/disable launch
+    const targetInput = document.getElementById('target-branch');
+    if (targetInput) {
+      targetInput.addEventListener('input', () => { targetInput.dataset.userEdited = 'true'; });
+    }
+
     const workList = document.getElementById('tpl-work-list');
     const tplText = document.getElementById('tpl-template');
     const countLabel = document.getElementById('tpl-count-label');
@@ -264,27 +434,16 @@
     function updateTemplateState() {
       const items = workList.value.split('\n').filter(l => l.trim()).length;
       const hasTemplate = tplText.value.trim().length > 0;
-      countLabel.textContent = items ? `${items} item${items !== 1 ? 's' : ''} → ${items} job${items !== 1 ? 's' : ''}` : '';
+      countLabel.textContent = items ? `${items} item${items !== 1 ? 's' : ''} \u2192 ${items} job${items !== 1 ? 's' : ''}` : '';
       launchBtn.disabled = !(items > 0 && hasTemplate);
       launchBtn.textContent = items > 0 ? `Launch ${items} Job${items !== 1 ? 's' : ''}` : 'Launch';
     }
 
     if (workList) workList.addEventListener('input', updateTemplateState);
     if (tplText) tplText.addEventListener('input', updateTemplateState);
+
+    // Auto-refresh jobs only (branches are left alone to preserve UI state)
+    setInterval(refreshJobs, 5000);
   });
-
-  async function refresh() {
-    try {
-      const [_, branches] = await Promise.all([
-        refreshJobs(),
-        fetch('/api/branches').then(r => r.json()),
-      ]);
-      renderBranches(branches);
-    } catch (e) {
-      console.error('Refresh failed:', e);
-    }
-  }
-
-  setInterval(refresh, 5000);
 </script>
 {% endblock %}

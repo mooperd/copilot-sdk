@@ -1,11 +1,12 @@
 apiVersion: batch/v1
 kind: Job
 metadata:
-  name: copilot-hello-__TASK_ID__
+  name: copilot-__TASK_ID__--__WORKER_ID__
   namespace: default
   labels:
     app: copilot-poc
     task-id: "__TASK_ID__"
+    worker-id: "__WORKER_ID__"
 spec:
   backoffLimit: 1
   ttlSecondsAfterFinished: 600
@@ -14,6 +15,7 @@ spec:
       labels:
         app: copilot-poc
         task-id: "__TASK_ID__"
+        worker-id: "__WORKER_ID__"
     spec:
       restartPolicy: Never
       containers:
@@ -23,8 +25,8 @@ spec:
           env:
             - name: TASK_ID
               value: "__TASK_ID__"
-            - name: TASK_PROMPT
-              value: "__TASK_PROMPT__"
+            - name: WORKER_ID
+              value: "__WORKER_ID__"
             - name: GITHUB_TOKEN
               valueFrom:
                 secretKeyRef:
@@ -39,11 +41,11 @@ spec:
               readOnly: true
           resources:
             requests:
-              cpu: "250m"
-              memory: "256Mi"
+              cpu: "1000m"
+              memory: "1024Mi"
             limits:
-              cpu: "500m"
-              memory: "512Mi"
+              cpu: "1000m"
+              memory: "1024Mi"
       volumes:
         - name: ssh-key
           secret:

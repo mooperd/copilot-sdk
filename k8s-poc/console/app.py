@@ -3,11 +3,16 @@
 
 import json
 import os
+import random
 import re
 import signal
 import subprocess
+import time
 import uuid
+from datetime import datetime, timezone
 from pathlib import Path
+
+import yaml
 
 from flask import Flask, render_template, request, redirect, url_for, jsonify, Response, stream_with_context
 from kubernetes import client as k8s_client, config as k8s_config
@@ -26,6 +31,7 @@ JOB_TEMPLATE = SCRIPT_DIR / "job-template.yaml"
 SSH_KEY = SCRIPT_DIR / "git-plus-ssh" / ".ssh-keys" / "id_ed25519"
 LOCAL_REPO = Path(os.environ.get("LOCAL_REPO", Path.home() / "Documents" / "GitHub" / "phr"))
 ACTIONS_LIST = SCRIPT_DIR / "Actions_list.txt"
+GIT_REPO_URL = "git@git-server.default.svc.cluster.local:/home/git/repo.git"
 
 
 def kubectl(*args: str) -> str:
@@ -105,13 +111,138 @@ def get_branches():
     return branches
 
 
-def dispatch_task(task_id: str, prompt: str):
+# ── Proquint ID generation ───────────────────────────────────────────────
+
+_CONSONANTS = "bdfghjklmnprstvz"
+_VOWELS = "aiou"
+
+
+def _encode_word(val: int) -> str:
+    """Encode a 16-bit value as a 5-char proquint word."""
+    c1 = _CONSONANTS[(val >> 12) & 0xF]
+    v1 = _VOWELS[(val >> 10) & 0x3]
+    c2 = _CONSONANTS[(val >> 6) & 0xF]
+    v2 = _VOWELS[(val >> 4) & 0x3]
+    c3 = _CONSONANTS[val & 0xF]
+    return f"{c1}{v1}{c2}{v2}{c3}"
+
+
+def proquint() -> str:
+    """Generate a random 2-word proquint (32 bits)."""
+    bits = random.getrandbits(32)
+    hi = (bits >> 16) & 0xFFFF
+    lo = bits & 0xFFFF
+    return f"{_encode_word(hi)}-{_encode_word(lo)}"
+
+
+# ── Git server operations (exec into pod) ────────────────────────────────
+
+def _git_server_pod() -> str | None:
+    """Find the running git-server pod name."""
+    pods = kubectl_json("get", "pods", "-l", "app=git-server",
+                        "--field-selector=status.phase=Running")
+    if not pods or not pods.get("items"):
+        return None
+    return pods["items"][0]["metadata"]["name"]
+
+
+def _git_server_exec(*args: str) -> str:
+    """Run a command inside the git-server pod as the git user. Raises on failure."""
+    pod = _git_server_pod()
+    if not pod:
+        raise RuntimeError("No running git-server pod found")
+    result = subprocess.run(
+        ["kubectl", "exec", pod, "--", "su", "-s", "/bin/sh", "git", "-c",
+         " ".join(args)],
+        capture_output=True, text=True, timeout=30,
+    )
+    if result.returncode != 0:
+        raise RuntimeError(f"Git server command failed (rc={result.returncode}): {result.stderr.strip()}")
+    return result.stdout.strip()
+
+
+def _git_server_base_ref() -> str:
+    """Get the HEAD commit SHA on the git server."""
+    return _git_server_exec(
+        "git", "-C", "/home/git/repo.git", "rev-parse", "HEAD",
+    )
+
+
+def create_task_branch(job_id: str, job_spec: dict, instructions: list[dict]):
+    """Create task/{id} branch on the git server with job spec + instruction files.
+
+    This exec's into the git-server pod, creates a branch, commits the job
+    directory with the spec and per-worker instruction files, all via git
+    plumbing commands (no working tree needed in a bare repo).
+
+    Args:
+        job_id: The proquint job ID.
+        job_spec: The job spec dict to write as {id}-job.json.
+        instructions: List of dicts, one per worker, written as instructions-w{n}.json.
+    """
+    pod = _git_server_pod()
+    if not pod:
+        raise RuntimeError("No running git-server pod found")
+
+    repo = "/home/git/repo.git"
+    base_ref = _git_server_exec("git", "-C", repo, "rev-parse", "HEAD")
+
+    # Hash each file by piping raw content via stdin — no shell escaping needed.
+    files = {f"{job_id}-job.json": json.dumps(job_spec, indent=2)}
+    for i, instr in enumerate(instructions, 1):
+        files[f"instructions-w{i}.yaml"] = yaml.dump(instr, default_flow_style=False, allow_unicode=True)
+
+    blob_shas = {}
+    for filename, content in files.items():
+        result = subprocess.run(
+            ["kubectl", "exec", "-i", pod, "--",
+             "su", "-s", "/bin/sh", "git", "-c",
+             f"git -C {repo} hash-object -w --stdin"],
+            input=content, capture_output=True, text=True, timeout=30,
+        )
+        if result.returncode != 0:
+            raise RuntimeError(f"hash-object failed for {filename}: {result.stderr.strip()}")
+        blob_shas[filename] = result.stdout.strip()
+
+    # Build tree + commit using only the blob SHAs — no content in the script.
+    inner_entries = " && ".join(
+        f'printf "100644 blob %s\\t{fn}\\n" {sha}'
+        for fn, sha in blob_shas.items()
+    )
+
+    script = (
+        f"set -e\n"
+        f"cd {repo}\n"
+        f"INNER_TREE=$( ({inner_entries}) | git mktree )\n"
+        f"EXISTING_CJ=$(git ls-tree {base_ref} .copilot-jobs 2>/dev/null | awk '{{print $3}}') || true\n"
+        f'if [ -n "$EXISTING_CJ" ]; then\n'
+        f'  CJ_TREE_HASH=$( (git ls-tree "$EXISTING_CJ" | grep -v "\\t{job_id}$";'
+        f'  printf "040000 tree %s\\t{job_id}\\n" "$INNER_TREE") | git mktree )\n'
+        f'else\n'
+        f'  CJ_TREE_HASH=$(printf "040000 tree %s\\t{job_id}\\n" "$INNER_TREE" | git mktree)\n'
+        f'fi\n'
+        f'ROOT_TREE=$( (git ls-tree {base_ref} | grep -v "\\t.copilot-jobs$";'
+        f' printf "040000 tree %s\\t.copilot-jobs\\n" "$CJ_TREE_HASH") | git mktree )\n'
+        f'COMMIT=$(echo "{job_id}: initial job spec" | git commit-tree $ROOT_TREE -p {base_ref})\n'
+        f'git update-ref refs/heads/task/{job_id} $COMMIT\n'
+    )
+
+    result = subprocess.run(
+        ["kubectl", "exec", pod, "--", "su", "-s", "/bin/bash", "git", "-c", script],
+        capture_output=True, text=True, timeout=30,
+    )
+    if result.returncode != 0:
+        raise RuntimeError(
+            f"create_task_branch failed for {job_id} (rc={result.returncode}):\n"
+            f"stdout: {result.stdout.strip()}\n"
+            f"stderr: {result.stderr.strip()}"
+        )
+
+
+def dispatch_task(job_id: str, worker_id: str):
     """Create a K8s Job from the template."""
     template = JOB_TEMPLATE.read_text()
-    manifest = template.replace("__TASK_ID__", task_id)
-    # Escape prompt for YAML (replace newlines, escape quotes)
-    safe_prompt = prompt.replace("\\", "\\\\").replace('"', '\\"').replace("\n", "\\n")
-    manifest = manifest.replace("__TASK_PROMPT__", safe_prompt)
+    manifest = template.replace("__TASK_ID__", job_id).replace("__WORKER_ID__", worker_id)
     subprocess.run(
         ["kubectl", "apply", "-f", "-"],
         input=manifest, text=True, timeout=15,
@@ -128,15 +259,35 @@ def index():
 @app.route("/dispatch", methods=["POST"])
 def dispatch():
     prompt = request.form.get("prompt", "").strip()
-    num_tasks = int(request.form.get("num_tasks", "1"))
+    num_workers = int(request.form.get("num_tasks", "1"))
 
     # Clean up old jobs first if requested
     if request.form.get("cleanup"):
         kubectl("delete", "jobs", "-l", "app=copilot-poc", "--ignore-not-found")
 
-    for i in range(1, num_tasks + 1):
-        task_id = f"{uuid.uuid4().hex[:6]}-{i}"
-        dispatch_task(task_id, prompt)
+    job_id = proquint()
+    base_ref = _git_server_base_ref()
+
+    job_spec = {
+        "job_id": job_id,
+        "created_at": datetime.now(timezone.utc).isoformat(),
+        "task_name": prompt[:80] if prompt else "ad-hoc task",
+        "base_ref": base_ref,
+        "worker_count": num_workers,
+    }
+
+    instructions = []
+    for i in range(1, num_workers + 1):
+        instructions.append({
+            "job_id": job_id,
+            "worker_id": f"w{i}",
+            "prompt": prompt,
+        })
+
+    create_task_branch(job_id, job_spec, instructions)
+
+    for i in range(1, num_workers + 1):
+        dispatch_task(job_id, f"w{i}")
 
     return redirect(url_for("index"))
 
@@ -154,13 +305,30 @@ def dispatch_template():
     if request.form.get("cleanup"):
         kubectl("delete", "jobs", "-l", "app=copilot-poc", "--ignore-not-found")
 
-    batch_prefix = uuid.uuid4().hex[:6]
+    job_id = proquint()
+    base_ref = _git_server_base_ref()
+
+    job_spec = {
+        "job_id": job_id,
+        "created_at": datetime.now(timezone.utc).isoformat(),
+        "task_name": template[:80],
+        "base_ref": base_ref,
+        "worker_count": len(items),
+    }
+
+    instructions = []
     for i, item in enumerate(items, 1):
-        # Sanitize item for use in K8s job name (lowercase alphanum + dash)
-        safe_name = re.sub(r'[^a-z0-9]+', '-', item.lower()).strip('-')[:40]
-        task_id = f"{batch_prefix}-{safe_name}"
         prompt = template.replace(f"{{{placeholder}}}", item)
-        dispatch_task(task_id, prompt)
+        instructions.append({
+            "job_id": job_id,
+            "worker_id": f"w{i}",
+            "prompt": prompt,
+        })
+
+    create_task_branch(job_id, job_spec, instructions)
+
+    for i in range(1, len(items) + 1):
+        dispatch_task(job_id, f"w{i}")
 
     return redirect(url_for("index"))
 
@@ -216,6 +384,40 @@ def api_jobs():
 @app.route("/api/branches")
 def api_branches():
     return jsonify(get_branches())
+
+
+@app.route("/api/branches/delete", methods=["POST"])
+def delete_branches_api():
+    """Delete branches from the git server."""
+    data = request.get_json()
+    if not data:
+        return jsonify({"ok": False, "error": "Invalid request"}), 400
+    branches = data.get("branches", [])
+    if not branches:
+        return jsonify({"ok": False, "error": "No branches specified"}), 400
+
+    pod = _git_server_pod()
+    if not pod:
+        return jsonify({"ok": False, "error": "No git server pod found"}), 500
+
+    deleted = []
+    errors = []
+    for branch in branches:
+        if not re.match(r'^[\w./-]+$', branch):
+            errors.append(f"Invalid branch name: {branch}")
+            continue
+        if branch in ('main', 'master', 'develop'):
+            errors.append(f"Cannot delete protected branch: {branch}")
+            continue
+        try:
+            _git_server_exec(
+                "git", "-C", "/home/git/repo.git", "branch", "-D", branch
+            )
+            deleted.append(branch)
+        except RuntimeError as e:
+            errors.append(f"{branch}: {e}")
+
+    return jsonify({"ok": True, "deleted": deleted, "errors": errors})
 
 
 # ── SSE log streaming ────────────────────────────────────────────────────
@@ -294,7 +496,6 @@ def _ensure_port_forward():
         ["kubectl", "port-forward", "svc/git-server", "2222:22"],
         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
     )
-    import time
     time.sleep(2)  # wait for port-forward to establish
 
 

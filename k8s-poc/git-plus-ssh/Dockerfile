@@ -12,9 +12,13 @@ RUN adduser --disabled-password --gecos "" git && \
     chown git:git /home/git/.ssh
 
 # Initialize bare repo with HEAD pointing to main
+# Configure git identity for the git user (not root) so plumbing
+# commands like commit-tree work when run via su -s ... git -c ...
 RUN git init --bare /home/git/repo.git && \
     git -C /home/git/repo.git symbolic-ref HEAD refs/heads/main && \
-    chown -R git:git /home/git/repo.git
+    chown -R git:git /home/git/repo.git && \
+    su -s /bin/sh git -c 'git config --global user.email "copilot-orchestrator@local"' && \
+    su -s /bin/sh git -c 'git config --global user.name "Copilot Orchestrator"'
 
 # Public key baked in at build time
 ARG SSH_PUB_KEY=""
